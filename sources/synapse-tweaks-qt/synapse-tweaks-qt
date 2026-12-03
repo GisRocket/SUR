@@ -1,136 +1,648 @@
 #!/usr/bin/env python3
-"""Synapse Tweaks: desktop controls for livepatch and Secure Boot status."""
+"""Synapse Tweaks desktop controls for livepatches and Secure Boot."""
 
 import shutil
 import sys
+from pathlib import Path
 
-from PyQt6.QtCore import QProcess
+from PyQt6.QtCore import QProcess, QSignalBlocker, QTimer, Qt
+from PyQt6.QtGui import QIcon, QTextCursor
 from PyQt6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-    QPushButton, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QPlainTextEdit,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
+
+
+APP_ICON = "/usr/share/icons/hicolor/scalable/apps/synapse-tweaks.svg"
+
+
+def icon_for_app():
+    icon = QIcon.fromTheme("synapse-tweaks")
+    if not icon.isNull():
+        return icon
+    local_icon = Path(__file__).with_name("synapse-tweaks.svg")
+    return QIcon(str(local_icon if local_icon.exists() else APP_ICON))
+
+
+def parse_fields(output):
+    fields = {}
+    for line in output.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            fields[key.strip().lower()] = value.strip()
+    return fields
+
+
+def section_items(output, heading):
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith(heading):
+            continue
+        first_value = line[len(heading):].strip()
+        if "unavailable" in first_value.lower():
+            return [], first_value
+        items = [first_value] if first_value else []
+        for following in lines[index + 1:]:
+            if not following.strip():
+                if items:
+                    break
+                continue
+            if not following.startswith((" ", "\t")):
+                break
+            items.append(following.strip())
+        return items, ""
+    return [], ""
 
 
 class SynapseTweaks(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Synapse Tweaks")
-        self.resize(760, 560)
+        self.setWindowIcon(icon_for_app())
+        self.setMinimumSize(900, 650)
+        self.resize(1040, 760)
         self.process = None
+        self.status_badges = {}
+        self.status_details = {}
+        self.status_contexts = {}
+        self.output_views = {}
+        self.pending_status_refresh = None
 
-        tabs = QTabWidget()
-        self.setCentralWidget(tabs)
+        root = QWidget()
+        root.setObjectName("appRoot")
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(26, 22, 26, 24)
+        root_layout.setSpacing(18)
+        self.setCentralWidget(root)
 
-        live = QWidget()
-        live_layout = QVBoxLayout(live)
-        live_layout.addWidget(QLabel(
-            "Kernel livepatches need a reviewed source patch for the exact running kernel. "
-            "The app does not invent patches. Automatic mode only processes supplied patches."
+        root_layout.addWidget(self.create_header())
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self.create_livepatch_page(), "Livepatches")
+        self.tabs.addTab(self.create_secureboot_page(), "Secure Boot")
+        root_layout.addWidget(self.tabs, 1)
+
+        self.statusBar().showMessage("Ready")
+        self.pending_status_refresh = ["live", "secure"]
+        self.start_next_status_refresh()
+
+    def create_header(self):
+        header = QFrame()
+        header.setObjectName("headerCard")
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(14)
+
+        icon = QLabel()
+        icon.setObjectName("appIcon")
+        icon.setPixmap(icon_for_app().pixmap(42, 42))
+        layout.addWidget(icon)
+
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        title = QLabel("Synapse Tweaks")
+        title.setObjectName("appTitle")
+        subtitle = QLabel("Kernel livepatches and Secure Boot controls")
+        subtitle.setObjectName("appSubtitle")
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        layout.addLayout(titles, 1)
+
+        refresh = QPushButton("Refresh status")
+        refresh.setObjectName("quietButton")
+        refresh.clicked.connect(self.refresh_current_status)
+        layout.addWidget(refresh)
+        return header
+
+    def create_page_heading(self, title_text, description):
+        heading = QVBoxLayout()
+        heading.setSpacing(5)
+        title = QLabel(title_text)
+        title.setObjectName("pageTitle")
+        detail = QLabel(description)
+        detail.setObjectName("pageDescription")
+        detail.setWordWrap(True)
+        heading.addWidget(title)
+        heading.addWidget(detail)
+        return heading
+
+    def create_status_card(self, target, label, initial_detail, initial_context):
+        card = QFrame()
+        card.setObjectName("statusCard")
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(18, 15, 18, 15)
+        layout.setSpacing(14)
+
+        dot = QLabel("●")
+        dot.setObjectName("statusDot")
+        layout.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
+
+        content = QVBoxLayout()
+        content.setSpacing(5)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        title = QLabel(label)
+        title.setObjectName("cardTitle")
+        badge = QLabel("Checking…")
+        badge.setObjectName("statusBadge")
+        badge.setProperty("tone", "neutral")
+        row.addWidget(title)
+        row.addWidget(badge)
+        row.addStretch(1)
+        content.addLayout(row)
+
+        detail = QLabel(initial_detail)
+        detail.setObjectName("statusDetail")
+        detail.setWordWrap(True)
+        content.addWidget(detail)
+
+        context = QLabel(initial_context)
+        context.setObjectName("statusContext")
+        context.setWordWrap(True)
+        content.addWidget(context)
+        layout.addLayout(content, 1)
+
+        self.status_badges[target] = badge
+        self.status_details[target] = detail
+        self.status_contexts[target] = context
+        return card
+
+    def create_log(self, target):
+        log = QPlainTextEdit()
+        log.setObjectName("operationLog")
+        log.setReadOnly(True)
+        log.setPlaceholderText("Command output will appear here.")
+        log.document().setMaximumBlockCount(800)
+        log.setMinimumHeight(145)
+        self.output_views[target] = log
+        return log
+
+    @staticmethod
+    def create_button(text, args, handler, primary=False, danger=False):
+        button = QPushButton(text)
+        button.setMinimumHeight(40)
+        if primary:
+            button.setObjectName("primaryButton")
+        elif danger:
+            button.setObjectName("dangerButton")
+        else:
+            button.setObjectName("actionButton")
+        button.clicked.connect(lambda _checked=False, command=args: handler(command))
+        return button
+
+    def create_livepatch_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(4, 18, 4, 4)
+        layout.setSpacing(15)
+        layout.addLayout(self.create_page_heading(
+            "Kernel livepatches",
+            "Review and build patches for the currently running kernel. Synapse never creates patches automatically.",
         ))
-        actions = QHBoxLayout()
-        for label, args in [
-            ("Enable automatic mode", ["enable"]),
-            ("Default / disable automatic mode", ["default"]),
-            ("Build supplied patch", ["build"]),
-            ("Load built patches", ["load"]),
-            ("Unload patches", ["unload"]),
-            ("Refresh", ["info"]),
-        ]:
-            button = QPushButton(label)
-            button.clicked.connect(lambda _checked=False, a=args: self.run_tool("synapse-tweaks", a))
-            actions.addWidget(button)
-        live_layout.addLayout(actions)
-
-        toggles = QHBoxLayout()
-        for label, args in [
-            ("Auto-build: enable", ["auto-build", "enable"]),
-            ("Auto-build: disable", ["auto-build", "disable"]),
-            ("Auto-load: enable", ["auto-load", "enable"]),
-            ("Auto-load: disable", ["auto-load", "disable"]),
-        ]:
-            button = QPushButton(label)
-            button.clicked.connect(lambda _checked=False, a=args: self.run_tool("synapse-tweaks", a))
-            toggles.addWidget(button)
-        live_layout.addLayout(toggles)
-        self.live_output = QPlainTextEdit()
-        self.live_output.setReadOnly(True)
-        live_layout.addWidget(self.live_output, 1)
-        tabs.addTab(live, "Livepatches")
-
-        secure = QWidget()
-        secure_layout = QVBoxLayout(secure)
-        secure_layout.addWidget(QLabel(
-            "Secure Boot uses Synapse's local MOK key. Firmware Secure Boot itself must be changed in UEFI settings."
+        layout.addWidget(self.create_status_card(
+            "live", "Livepatch status", "Checking the running kernel and loaded patches…", "Kernel: checking…"
         ))
-        secure_actions = QHBoxLayout()
-        for label, action in [
-            ("Status", "status"), ("Enable chain", "enable"),
-            ("Set default entry", "default"), ("Disable chain", "disable"),
-            ("Enroll key", "enroll"),
-        ]:
-            button = QPushButton(label)
-            button.clicked.connect(lambda _checked=False, a=action: self.run_secureboot(a))
-            secure_actions.addWidget(button)
-        secure_layout.addLayout(secure_actions)
-        self.secure_output = QPlainTextEdit()
-        self.secure_output.setReadOnly(True)
-        secure_layout.addWidget(self.secure_output, 1)
-        tabs.addTab(secure, "Secure Boot")
 
-        self.run_tool("synapse-tweaks", ["info"], ask=False)
-        self.run_secureboot("status", ask=False)
+        actions = QFrame()
+        actions.setObjectName("sectionCard")
+        action_layout = QVBoxLayout(actions)
+        action_layout.setContentsMargins(16, 14, 16, 16)
+        action_layout.setSpacing(12)
+        action_title = QLabel("Actions")
+        action_title.setObjectName("sectionTitle")
+        action_layout.addWidget(action_title)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(9)
+        for text, args, primary, danger in [
+            ("Build approved patches", ["build"], True, False),
+            ("Load patches", ["load"], False, False),
+            ("Unload patches", ["unload"], False, True),
+            ("Manual mode", ["default"], False, False),
+        ]:
+            buttons.addWidget(self.create_button(
+                text, args, lambda command: self.run_tool("synapse-tweaks", command), primary, danger
+            ))
+        action_layout.addLayout(buttons)
+
+        automation = QHBoxLayout()
+        automation.setSpacing(18)
+        automation_label = QLabel("Automation")
+        automation_label.setObjectName("mutedLabel")
+        automation.addWidget(automation_label)
+        self.auto_build_toggle = QCheckBox("Build reviewed patches after kernel updates")
+        self.auto_load_toggle = QCheckBox("Load locally built patches at startup")
+        self.auto_build_toggle.toggled.connect(
+            lambda checked: self.run_tool("synapse-tweaks", ["auto-build", "enable" if checked else "disable"])
+        )
+        self.auto_load_toggle.toggled.connect(
+            lambda checked: self.run_tool("synapse-tweaks", ["auto-load", "enable" if checked else "disable"])
+        )
+        automation.addWidget(self.auto_build_toggle, 1)
+        automation.addWidget(self.auto_load_toggle, 1)
+        action_layout.addLayout(automation)
+        layout.addWidget(actions)
+
+        log_header = QHBoxLayout()
+        log_title = QLabel("Activity log")
+        log_title.setObjectName("sectionTitle")
+        clear = QPushButton("Clear")
+        clear.setObjectName("textButton")
+        clear.clicked.connect(lambda: self.output_views["live"].clear())
+        log_header.addWidget(log_title)
+        log_header.addStretch(1)
+        log_header.addWidget(clear)
+        layout.addLayout(log_header)
+        layout.addWidget(self.create_log("live"), 1)
+        return page
+
+    def create_secureboot_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(4, 18, 4, 4)
+        layout.setSpacing(15)
+        layout.addLayout(self.create_page_heading(
+            "Secure Boot",
+            "Manage Synapse’s signed boot chain. Firmware Secure Boot settings are changed separately in UEFI setup.",
+        ))
+        layout.addWidget(self.create_status_card(
+            "secure", "Boot-chain status", "Checking firmware state and local signing key…", "Firmware: checking…"
+        ))
+
+        actions = QFrame()
+        actions.setObjectName("sectionCard")
+        action_layout = QVBoxLayout(actions)
+        action_layout.setContentsMargins(16, 14, 16, 16)
+        action_layout.setSpacing(12)
+        title = QLabel("Actions")
+        title.setObjectName("sectionTitle")
+        action_layout.addWidget(title)
+
+        row = QHBoxLayout()
+        row.setSpacing(9)
+        for text, command, primary, danger in [
+            ("Enable boot chain", "enable", True, False),
+            ("Set default entry", "default", False, False),
+            ("Enroll key", "enroll", False, False),
+            ("Disable boot chain", "disable", False, True),
+        ]:
+            button = QPushButton(text)
+            button.setMinimumHeight(40)
+            button.setObjectName("primaryButton" if primary else "dangerButton" if danger else "actionButton")
+            button.clicked.connect(lambda _checked=False, action=command: self.run_secureboot(action))
+            row.addWidget(button)
+        action_layout.addLayout(row)
+        layout.addWidget(actions)
+
+        note = QLabel(
+            "Before changing the boot chain on a dual-boot computer, make sure you can access your recovery key."
+        )
+        note.setObjectName("noticeLabel")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        log_header = QHBoxLayout()
+        log_title = QLabel("Activity log")
+        log_title.setObjectName("sectionTitle")
+        clear = QPushButton("Clear")
+        clear.setObjectName("textButton")
+        clear.clicked.connect(lambda: self.output_views["secure"].clear())
+        log_header.addWidget(log_title)
+        log_header.addStretch(1)
+        log_header.addWidget(clear)
+        layout.addLayout(log_header)
+        layout.addWidget(self.create_log("secure"), 1)
+        return page
+
+    def set_status(self, target, text, detail, context="", tone="neutral"):
+        badge = self.status_badges[target]
+        badge.setText(text)
+        badge.setProperty("tone", tone)
+        badge.style().unpolish(badge)
+        badge.style().polish(badge)
+        self.status_details[target].setText(detail)
+        self.status_contexts[target].setText(context)
+
+    def refresh_current_status(self):
+        target = "live" if self.tabs.currentIndex() == 0 else "secure"
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            self.statusBar().showMessage("Another operation is still running", 3500)
+            return
+        if target == "live":
+            self.refresh_live_status()
+        else:
+            self.run_secureboot("status", ask=False)
+
+    def start_next_status_refresh(self):
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        if not self.pending_status_refresh:
+            return
+        target = self.pending_status_refresh.pop(0)
+        if target == "live":
+            self.refresh_live_status()
+        else:
+            self.run_secureboot("status", ask=False)
+
+    def refresh_live_status(self):
+        self.run_tool("synapse-tweaks", ["info"], ask=False, target="live", status_query=True)
 
     def run_secureboot(self, action, ask=True):
-        self.run_tool("synapse-tweaks", ["secureboot", action], ask=ask, target="secure")
+        self.run_tool(
+            "synapse-tweaks", ["secureboot", action], ask=ask, target="secure", status_query=(action == "status")
+        )
 
-    def run_tool(self, program, args, ask=True, target="live"):
+    def run_tool(self, program, args, ask=True, target="live", status_query=False):
         if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Synapse Tweaks", "Wait for the current operation to finish.")
+            self.statusBar().showMessage("Another operation is still running", 3500)
             return
-        if ask and program == "synapse-tweaks" and args[:2] in (
-            ["secureboot", "enable"], ["secureboot", "disable"]
-        ):
+
+        if ask and args[:2] in (["secureboot", "enable"], ["secureboot", "disable"]):
             action = "enable" if args[1] == "enable" else "disable"
             result = QMessageBox.warning(
-                self, "Secure Boot change",
-                f"This will {action} the Synapse Secure Boot boot chain. You may need to change firmware settings separately. "
-                "On a dual-boot PC, keep your Windows recovery key available. Continue?",
+                self,
+                "Change Secure Boot chain",
+                f"This will {action} the Synapse Secure Boot boot chain. Firmware settings may need a separate change. "
+                "On a dual-boot PC, make sure your recovery key is available. Continue?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if result != QMessageBox.StandardButton.Yes:
                 return
+
         pkexec = shutil.which("pkexec")
         if not pkexec:
+            self.set_status(target, "Unavailable", "pkexec is not installed.", tone="warning")
             QMessageBox.critical(self, "Synapse Tweaks", "pkexec is not installed.")
             return
-        command = [shutil.which("synapse-tweaks") or "/usr/bin/synapse-tweaks", *args]
+
+        executable = shutil.which(program) or "/usr/bin/synapse-tweaks"
+        command = [executable, *args]
+        self.set_status(
+            target,
+            "Checking…" if status_query else "Working…",
+            "Reading system state…" if status_query else "The requested operation is running.",
+            "",
+            "neutral",
+        )
+        view = self.output_views[target]
+        if view.toPlainText():
+            view.appendPlainText("")
+        view.appendPlainText(f"$ {' '.join(command)}")
         self.process = QProcess(self)
         self.process.setProgram(pkexec)
         self.process.setArguments(command)
         self.process.setProperty("target", target)
+        self.process.setProperty("statusQuery", status_query)
+        self.process.setProperty("command", " ".join(args))
+        self.process.setProperty("output", "")
+        self.process.errorOccurred.connect(self.process_error)
         self.process.readyReadStandardOutput.connect(self.collect_output)
         self.process.readyReadStandardError.connect(self.collect_output)
         self.process.finished.connect(self.finished)
-        getattr(self, f"{target}_output").appendPlainText(f"$ {' '.join(command)}")
         self.process.start()
+        self.statusBar().showMessage("Checking system status…" if status_query else "Running system operation…")
+
+    def process_error(self, error):
+        if not self.process:
+            return
+        process = self.process
+        target = process.property("target")
+        status_query = process.property("statusQuery")
+        message = process.errorString()
+        process.deleteLater()
+        self.process = None
+        self.set_status(
+            target,
+            "Status unavailable" if status_query else "Action failed",
+            message or "The command could not be started.",
+            tone="warning" if status_query else "danger",
+        )
+        self.output_views[target].appendPlainText(f"Error: {message}")
+        self.statusBar().showMessage("Could not start the system command", 5000)
+        if self.pending_status_refresh:
+            QTimer.singleShot(0, self.start_next_status_refresh)
 
     def collect_output(self):
+        if not self.process:
+            return
         target = self.process.property("target")
-        output = getattr(self, f"{target}_output")
         data = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
         data += bytes(self.process.readAllStandardError()).decode(errors="replace")
         if data:
-            output.appendPlainText(data.rstrip())
+            self.process.setProperty("output", self.process.property("output") + data)
+            view = self.output_views[target]
+            view.moveCursor(QTextCursor.MoveOperation.End)
+            view.insertPlainText(data)
+            view.ensureCursorVisible()
 
     def finished(self, code, _status):
+        if not self.process:
+            return
         self.collect_output()
-        target = self.process.property("target")
-        getattr(self, f"{target}_output").appendPlainText(f"Finished with exit code {code}.\n")
+        process = self.process
+        target = process.property("target")
+        status_query = process.property("statusQuery")
+        command = process.property("command")
+        output = process.property("output")
         self.process = None
+        success = code == 0
+
+        if status_query:
+            self.apply_status_output(target, output, success)
+            if self.pending_status_refresh:
+                QTimer.singleShot(0, self.start_next_status_refresh)
+        elif success:
+            self.set_status(target, "Complete", "Operation finished successfully. Refreshing system state…", tone="success")
+            if target == "live":
+                QTimer.singleShot(350, self.refresh_live_status)
+            else:
+                QTimer.singleShot(350, lambda: self.run_secureboot("status", ask=False))
+        else:
+            self.set_status(target, "Action failed", f"The operation exited with code {code}.", tone="danger")
+        self.statusBar().showMessage(
+            f"{command} {'completed' if success else 'failed'}", 4500
+        )
+
+    def apply_status_output(self, target, output, success):
+        if not success:
+            summary = "Could not read system status. Check permissions and the activity log."
+            self.set_status(target, "Status unavailable", summary, tone="warning")
+            return
+
+        fields = parse_fields(output)
+        if target == "live":
+            self.apply_livepatch_status(output, fields)
+        else:
+            self.apply_secureboot_status(fields)
+
+    def apply_livepatch_status(self, output, fields):
+        loaded, unavailable = section_items(output, "Loaded livepatches:")
+        kernel = fields.get("kernel", "Unknown kernel")
+        build = fields.get("config_livepatch", "unknown")
+        klp_build = fields.get("config_klp_build", "unknown")
+        auto_build = fields.get("automatic building", "unknown")
+        auto_load = fields.get("automatic loading", "unknown")
+
+        for toggle, state in ((self.auto_build_toggle, auto_build), (self.auto_load_toggle, auto_load)):
+            blocker = QSignalBlocker(toggle)
+            toggle.setChecked(state.lower() == "enabled")
+            del blocker
+
+        if unavailable:
+            self.set_status("live", "Unavailable", unavailable, f"{kernel} · livepatch interface not present", "warning")
+        elif loaded:
+            count = len(loaded)
+            noun = "patch" if count == 1 else "patches"
+            self.set_status(
+                "live", f"{count} active", f"{count} livepatch {noun} currently loaded.",
+                f"{kernel} · {', '.join(loaded)}", "success"
+            )
+        elif build.strip().lower() != "y" or klp_build.strip().lower() != "y":
+            self.set_status(
+                "live", "Needs attention", "This kernel does not report the required livepatch build options.",
+                f"{kernel} · CONFIG_LIVEPATCH={build} · CONFIG_KLP_BUILD={klp_build}", "warning"
+            )
+        else:
+            self.set_status(
+                "live", "No active patches", "The livepatch interface is ready; no patches are currently loaded.",
+                f"{kernel} · auto-build {auto_build} · auto-load {auto_load}", "neutral"
+            )
+
+    def apply_secureboot_status(self, fields):
+        firmware = fields.get("secure boot (firmware)", "Firmware state unknown")
+        chain = fields.get("chain enabled", "unknown").lower()
+        mok = fields.get("local mok key", "unknown").lower()
+        enrolled = fields.get("mok key enrolled", "not reported").lower()
+        firmware_text = firmware.lower()
+        if "enabled" in firmware_text:
+            firmware_state = "enabled"
+        elif "disabled" in firmware_text:
+            firmware_state = "disabled"
+        else:
+            firmware_state = "unknown"
+
+        if chain.startswith("yes"):
+            if enrolled == "yes":
+                tone, badge, detail = "success", "Chain enabled", "Synapse’s signed boot chain is configured and the MOK key is enrolled."
+            elif enrolled == "no":
+                tone, badge, detail = "warning", "Key enrollment needed", "The boot chain is enabled, but the MOK key is not enrolled yet."
+            else:
+                tone, badge, detail = "warning", "Check key enrollment", "The boot chain is enabled; MOK enrollment status was not reported."
+        elif firmware_state == "enabled":
+            tone, badge, detail = "warning", "Review setup", "Firmware Secure Boot is active; the Synapse chain is not enabled."
+        elif mok == "missing":
+            tone, badge, detail = "neutral", "Not configured", "The local MOK key has not been created."
+        elif firmware_state == "unknown":
+            tone, badge, detail = "warning", "Status incomplete", "Firmware Secure Boot state could not be confirmed."
+        else:
+            tone, badge, detail = "neutral", "Chain disabled", "The Synapse signed boot chain is currently disabled."
+
+        context = f"{firmware} · MOK key {mok} · enrollment {enrolled}"
+        self.set_status("secure", badge, detail, context, tone)
+
+
+def apply_style(app):
+    app.setStyle("Fusion")
+    app.setStyleSheet("""
+        QWidget {
+            color: #17243a;
+            font-family: "Inter", "Noto Sans", sans-serif;
+            font-size: 13px;
+        }
+        QMainWindow, QWidget#appRoot { background: #f3f6fb; }
+        QFrame#headerCard, QFrame#statusCard, QFrame#sectionCard {
+            background: #ffffff;
+            border: 1px solid #e0e7f0;
+            border-radius: 12px;
+        }
+        QLabel#appTitle { font-size: 19px; font-weight: 700; color: #152238; }
+        QLabel#appSubtitle, QLabel#pageDescription, QLabel#statusContext, QLabel#mutedLabel {
+            color: #65748b;
+        }
+        QLabel#pageTitle { font-size: 24px; font-weight: 700; color: #14213a; }
+        QLabel#cardTitle, QLabel#sectionTitle { font-size: 14px; font-weight: 650; color: #1d2b42; }
+        QLabel#statusDetail { color: #40516a; font-size: 13px; }
+        QLabel#statusDot { color: #4b6de8; font-size: 18px; }
+        QLabel#statusBadge {
+            border-radius: 10px;
+            padding: 4px 10px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        QLabel#statusBadge[tone="neutral"] { color: #43536b; background: #edf1f7; }
+        QLabel#statusBadge[tone="success"] { color: #176844; background: #e6f5ee; }
+        QLabel#statusBadge[tone="warning"] { color: #85530a; background: #fff3d8; }
+        QLabel#statusBadge[tone="danger"] { color: #a43838; background: #fde9e8; }
+        QPushButton {
+            border: 1px solid #d5deeb;
+            border-radius: 8px;
+            padding: 8px 13px;
+            background: #ffffff;
+            color: #263650;
+            font-weight: 600;
+        }
+        QPushButton:hover { background: #f4f7fc; border-color: #9cafd0; }
+        QPushButton:pressed { background: #e9eef8; }
+        QPushButton#primaryButton { color: #ffffff; background: #365ee8; border-color: #365ee8; }
+        QPushButton#primaryButton:hover { background: #2f53d2; }
+        QPushButton#dangerButton { color: #9f3434; background: #fffafa; border-color: #edcece; }
+        QPushButton#dangerButton:hover { background: #fff0ef; border-color: #dfabab; }
+        QPushButton#quietButton { background: #f8faff; }
+        QPushButton#textButton { border: none; background: transparent; color: #50627e; }
+        QPushButton#textButton:hover { color: #2f53d2; background: #edf2fb; }
+        QCheckBox { color: #43536b; spacing: 8px; }
+        QCheckBox::indicator { width: 17px; height: 17px; }
+        QCheckBox::indicator:unchecked { border: 1px solid #bdc9da; border-radius: 5px; background: #fff; }
+        QCheckBox::indicator:checked { border: 1px solid #365ee8; border-radius: 5px; background: #365ee8; }
+        QLabel#noticeLabel {
+            background: #fff8e8;
+            color: #795a20;
+            border: 1px solid #f1e0b7;
+            border-radius: 8px;
+            padding: 10px 12px;
+        }
+        QPlainTextEdit#operationLog {
+            color: #d7e1f3;
+            background: #17243a;
+            border: 1px solid #263650;
+            border-radius: 9px;
+            padding: 10px;
+            font-family: "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+            font-size: 12px;
+        }
+        QTabWidget::pane { border: none; background: transparent; }
+        QTabBar::tab {
+            color: #60718a;
+            background: transparent;
+            border: none;
+            border-bottom: 2px solid transparent;
+            padding: 10px 16px;
+            margin-right: 6px;
+            font-weight: 600;
+        }
+        QTabBar::tab:selected { color: #3158d5; border-bottom-color: #4168ef; }
+        QTabBar::tab:hover:!selected { color: #273c60; }
+        QStatusBar { color: #64748b; background: transparent; }
+    """)
 
 
 app = QApplication(sys.argv)
+app.setApplicationName("Synapse Tweaks")
+app.setOrganizationName("Synapse Linux")
+app.setWindowIcon(icon_for_app())
+apply_style(app)
 window = SynapseTweaks()
 window.show()
 sys.exit(app.exec())

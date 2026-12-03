@@ -26,6 +26,7 @@ case "$tool" in
   synapse-tweaks-qt)
     install_exec "$src/synapse-tweaks-qt" /usr/bin/synapse-tweaks-qt
     install_desktop "$src/synapse-tweaks.desktop" synapse-tweaks.desktop
+    install_data "$src/synapse-tweaks.svg" /usr/share/icons/hicolor/scalable/apps/synapse-tweaks.svg
     ;;
   synapse-run)
     install_exec "$src/synapse-run" /usr/bin/synapse-run
