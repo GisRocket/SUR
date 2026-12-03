@@ -1,11 +1,11 @@
 # SUR — Synapse User Repository
 
 SUR is a pacman repository for Synapse Linux tools. This GitHub repository contains the package sources, Arch Linux
-build scripts, and GitHub Actions workflow. Actions builds x86_64 packages in an Arch Linux container and publishes
-the packages and pacman database to the `gh-pages` branch for GitHub Pages.
+build scripts, and GitHub Actions workflow. Actions builds Arch packages and publishes the packages and matching
+`sur.db` database for `x86_64` and `aarch64` to the `gh-pages` branch for GitHub Pages.
 
 - Source repository: <https://github.com/GisRocket/SUR>
-- Pacman repository: <https://gisrocket.github.io/SUR/repo/x86_64>
+- Pacman repositories: [x86_64](https://gisrocket.github.io/SUR/repo/x86_64) · [aarch64](https://gisrocket.github.io/SUR/repo/aarch64)
 
 ## Repository layout
 
@@ -19,6 +19,11 @@ the packages and pacman database to the `gh-pages` branch for GitHub Pages.
 The ISO-only `synapse-installer` and `synapse-live-setup` source snapshots are included for reference, but are not
 general Arch packages because they depend on the Synapse live installer environment. The OOBE package does not
 enable its first-boot service. Audio and zram service units are installed disabled.
+
+Current packages contain shell, Python, and desktop data files, so their PKGBUILD correctly marks them `arch=('any')`.
+The same package archives are listed in both architecture-specific repository paths; there are no native binaries to
+compile separately at this time. If a tool adds compiled binaries, its package metadata and build recipe should declare
+the supported architecture and build on a native runner for that architecture.
 
 ## GitHub setup
 
@@ -101,13 +106,13 @@ Add this section to `/etc/pacman.conf`:
 ```ini
 [sur]
 SigLevel = Required TrustedOnly
-Server = https://gisrocket.github.io/SUR/repo/x86_64
+Server = https://gisrocket.github.io/SUR/repo/$arch
 ```
 
 Refresh package databases and install tools:
 
 ```sh
-sudo pacman -Syu synapse-tweaks synapse-tweaks-qt
+sudo pacman -Syu synapse-tweaks-git synapse-tweaks-qt-git
 ```
 
 Pacman verifies the signed repository database and package archives against the key in its keyring. Inspect or remove
@@ -119,8 +124,9 @@ the key later with `sudo pacman-key --finger YOUR_FULL_FINGERPRINT` or
 - A push to `main` or `master` builds the latest `-git` package for each name in `packaging/tools.list`.
 - A tag such as `v1.2.3` builds both stable packages at version `1.2.3` and the current `-git` packages.
 - Stable and `-git` packages provide the same tool and conflict with each other, so install one channel at a time.
-- The workflow builds x86_64 packages in `archlinux:base-devel`, creates the pacman database with `repo-add`, signs it
-  when the GPG secrets are configured, and publishes the result to `gh-pages`.
+- The workflow builds the architecture-independent packages in `archlinux:base-devel`, creates a `sur.db` database
+  with `repo-add`, signs the packages and database when the GPG secrets are configured, and publishes the packages
+  and database under both `x86_64` and `aarch64` paths on `gh-pages`.
 - `gh-pages` contains generated output. Keep source, package metadata, and workflow changes on `main` or `master`; the
   publisher replaces `gh-pages` with the current package set.
 
@@ -132,7 +138,7 @@ case, dependency metadata, and name to `packaging/tools.list`. For a compiled to
 
 ## Build locally
 
-On an x86_64 Arch Linux system with `base-devel`, run from the repository root:
+On an x86_64 or aarch64 Arch Linux system with `base-devel`, run from the repository root:
 
 ```sh
 ./scripts/build-repo.sh --git-only

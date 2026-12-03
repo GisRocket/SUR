@@ -37,61 +37,76 @@ else
     git -C "$public_dir" checkout -q --orphan gh-pages
 fi
 
-install -d -m 0755 "$public_dir/repo/x86_64"
-for package_file in "$packages_dir"/*.pkg.tar.zst; do
-    package_name="$(pacman -Qp --quiet "$package_file")"
-    [[ -n "$package_name" ]] || {
-        echo "Could not read package name from $package_file" >&2
-        exit 1
-    }
-    [[ "$package_name" =~ ^[A-Za-z0-9@._+-]+$ ]] || {
-        echo "Invalid package name in $package_file" >&2
-        exit 1
-    }
-    for old_file in "$public_dir/repo/x86_64/$package_name"-*.pkg.tar.zst*; do
-        [[ -e "$old_file" ]] || continue
-        rm -f -- "$old_file"
+for arch in x86_64 aarch64; do
+    arch_repo_dir="$public_dir/repo/$arch"
+    install -d -m 0755 "$arch_repo_dir"
+
+    for package_file in "$packages_dir"/*.pkg.tar.zst; do
+        package_name="$(pacman -Qp --quiet "$package_file")"
+        package_arch="$(bsdtar -xOf "$package_file" .PKGINFO | awk -F ' = ' '$1 == "arch" { print $2; exit }')"
+        [[ -n "$package_name" && -n "$package_arch" ]] || {
+            echo "Could not read package metadata from $package_file" >&2
+            exit 1
+        }
+        [[ "$package_name" =~ ^[A-Za-z0-9@._+-]+$ ]] || {
+            echo "Invalid package name in $package_file" >&2
+            exit 1
+        }
+        if [[ "$package_arch" != any && "$package_arch" != "$arch" ]]; then
+            continue
+        fi
+        for old_file in "$arch_repo_dir/$package_name"-*.pkg.tar.zst*; do
+            [[ -e "$old_file" ]] || continue
+            rm -f -- "$old_file"
+        done
+        cp -f "$package_file" "$arch_repo_dir/"
+        [[ ! -f "$package_file.sig" ]] || cp -f "$package_file.sig" "$arch_repo_dir/"
     done
-    cp -f "$package_file" "$public_dir/repo/x86_64/"
-    [[ ! -f "$package_file.sig" ]] || cp -f "$package_file.sig" "$public_dir/repo/x86_64/"
+
+    package_files=("$arch_repo_dir"/*.pkg.tar.zst)
+    ((${#package_files[@]})) || {
+        echo "No compatible packages found for $arch." >&2
+        exit 1
+    }
+
+    # Rebuild both names so old synapse.db files are removed during migration to sur.db.
+    for db_name in sur synapse; do
+        rm -f -- \
+            "$arch_repo_dir/$db_name.db" \
+            "$arch_repo_dir/$db_name.db.tar.gz" \
+            "$arch_repo_dir/$db_name.db.tar.gz.sig" \
+            "$arch_repo_dir/$db_name.files" \
+            "$arch_repo_dir/$db_name.files.tar.gz" \
+            "$arch_repo_dir/$db_name.files.tar.gz.sig"
+    done
+
+    if [[ -f "$repo_root/output/repo-key.asc" ]]; then
+        install -d -m 0755 "$arch_repo_dir/keyring"
+        cp -f "$repo_root/output/repo-key.asc" "$arch_repo_dir/keyring/synapse-repo.gpg"
+        gpg --batch --with-colons --show-keys "$repo_root/output/repo-key.asc" |
+            awk -F: '$1 == "fpr" { print $10; exit }' > "$arch_repo_dir/keyring/synapse-repo.gpg.fingerprint"
+        chmod 0644 \
+            "$arch_repo_dir/keyring/synapse-repo.gpg" \
+            "$arch_repo_dir/keyring/synapse-repo.gpg.fingerprint"
+    else
+        rm -f -- \
+            "$arch_repo_dir/keyring/synapse-repo.gpg" \
+            "$arch_repo_dir/keyring/synapse-repo.gpg.fingerprint"
+    fi
+
+    if [[ -n "${REPO_SIGNING_KEY_ID:-}" ]]; then
+        repo-add --sign --key "$REPO_SIGNING_KEY_ID" \
+            "$arch_repo_dir/sur.db.tar.gz" "${package_files[@]}"
+    else
+        repo-add "$arch_repo_dir/sur.db.tar.gz" "${package_files[@]}"
+    fi
 done
-
-# Rebuild the database from the current package set so stale versions disappear.
-rm -f -- \
-    "$public_dir/repo/x86_64/synapse.db" \
-    "$public_dir/repo/x86_64/synapse.db.tar.gz" \
-    "$public_dir/repo/x86_64/synapse.db.tar.gz.sig" \
-    "$public_dir/repo/x86_64/synapse.files" \
-    "$public_dir/repo/x86_64/synapse.files.tar.gz" \
-    "$public_dir/repo/x86_64/synapse.files.tar.gz.sig"
-
-if [[ -f "$repo_root/output/repo-key.asc" ]]; then
-    install -d -m 0755 "$public_dir/repo/x86_64/keyring"
-    cp -f "$repo_root/output/repo-key.asc" "$public_dir/repo/x86_64/keyring/synapse-repo.gpg"
-    gpg --batch --with-colons --show-keys "$repo_root/output/repo-key.asc" |
-        awk -F: '$1 == "fpr" { print $10; exit }' > "$public_dir/repo/x86_64/keyring/synapse-repo.gpg.fingerprint"
-    chmod 0644 \
-        "$public_dir/repo/x86_64/keyring/synapse-repo.gpg" \
-        "$public_dir/repo/x86_64/keyring/synapse-repo.gpg.fingerprint"
-else
-    rm -f -- \
-        "$public_dir/repo/x86_64/keyring/synapse-repo.gpg" \
-        "$public_dir/repo/x86_64/keyring/synapse-repo.gpg.fingerprint"
-fi
-
-package_files=("$public_dir"/repo/x86_64/*.pkg.tar.zst)
-if [[ -n "${REPO_SIGNING_KEY_ID:-}" ]]; then
-    repo-add --sign --key "$REPO_SIGNING_KEY_ID" \
-        "$public_dir/repo/x86_64/synapse.db.tar.gz" "${package_files[@]}"
-else
-    repo-add "$public_dir/repo/x86_64/synapse.db.tar.gz" "${package_files[@]}"
-fi
 
 cat > "$public_dir/index.html" <<'EOF'
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><title>Synapse Linux Arch repository</title>
 <h1>Synapse Linux Arch repository</h1>
-<p>Pacman packages for x86_64 are in <code>/repo/x86_64</code>.</p>
+<p>Pacman packages are available for <code>x86_64</code> and <code>aarch64</code>.</p>
 <p>See the source repository README for repository setup and signing instructions.</p>
 </html>
 EOF
@@ -107,4 +122,4 @@ if git -C "$public_dir" diff --cached --quiet; then
 fi
 git -C "$public_dir" commit -m "Publish Arch package repository"
 git -C "$public_dir" push --force origin "HEAD:gh-pages"
-echo "Published: https://${GITHUB_REPOSITORY%%/*}.github.io/${GITHUB_REPOSITORY#*/}/repo/x86_64"
+echo "Published: https://${GITHUB_REPOSITORY%%/*}.github.io/${GITHUB_REPOSITORY#*/}/repo/{x86_64,aarch64}"

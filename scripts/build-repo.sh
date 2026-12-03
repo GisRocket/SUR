@@ -22,8 +22,9 @@ while (($#)); do
     esac
 done
 
-[[ "$(uname -m)" == x86_64 ]] || {
-    echo "This repository template currently builds x86_64 packages." >&2
+build_arch="$(uname -m)"
+[[ "$build_arch" == x86_64 || "$build_arch" == aarch64 ]] || {
+    echo "Supported build architectures are x86_64 and aarch64; found $build_arch." >&2
     exit 1
 }
 if [[ -n "$release_version" && ! "$release_version" =~ ^[0-9]+([.][A-Za-z0-9]+)*$ ]]; then
@@ -71,8 +72,8 @@ if [[ "$(id -u)" -eq 0 ]]; then
     chown -R "$builder:$builder" "$output_dir"
 fi
 
-git_count="$(git -C "$repo_root" rev-list --count HEAD 2>/dev/null || echo 1)"
-git_hash="$(git -C "$repo_root" rev-parse --short=8 HEAD 2>/dev/null || echo local000)"
+git_count="$(git -c safe.directory="$repo_root" -C "$repo_root" rev-list --count HEAD 2>/dev/null || echo "${GITHUB_RUN_NUMBER:-1}")"
+git_hash="$(git -c safe.directory="$repo_root" -C "$repo_root" rev-parse --short=8 HEAD 2>/dev/null || printf '%s' "${GITHUB_SHA:-local000}" | cut -c1-8)"
 git_version="0.1.0.r${git_count}.g${git_hash}"
 mapfile -t tool_names < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$repo_root/packaging/tools.list")
 ((${#tool_names[@]})) || { echo "No tools listed in packaging/tools.list" >&2; exit 1; }
@@ -98,7 +99,7 @@ build_one() {
         makepkg_args+=(--sign)
     fi
 
-    echo "[build] $pkgname $pkgver (Arch x86_64)"
+    echo "[build] $pkgname $pkgver (Arch $build_arch)"
     if [[ "$(id -u)" -eq 0 ]]; then
         runuser -u "$builder" -- env \
             SYNAPSE_REPO_ROOT="$repo_root" \
