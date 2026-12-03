@@ -41,32 +41,89 @@ module_files() {
 }
 
 cmd_info() {
-    local arch build_dir config klp_script
+    local arch build_dir config klp_script livepatch_config klp_build_config source_patches built_modules
+    local service_load service_active service_sub service_result service_enabled tool_path
     arch="$(uname -m)"
     echo "Kernel: $KERNEL_RELEASE ($arch)"
     build_dir="$(find_build_dir 2>/dev/null || true)"
     klp_script="$(find_klp_build 2>/dev/null || true)"
     echo "Kernel build tree: ${build_dir:-missing for $KERNEL_RELEASE}"
     echo "klp-build: ${klp_script:-missing}"
-    config="${build_dir:+$build_dir/.config}"
-    if [ -r "$config" ]; then
-        echo "CONFIG_LIVEPATCH: $(sed -n 's/^CONFIG_LIVEPATCH=//p' "$config" | head -n1 | sed 's/^$/not enabled/')"
-        echo "CONFIG_KLP_BUILD: $(sed -n 's/^CONFIG_KLP_BUILD=//p' "$config" | head -n1 | sed 's/^$/not enabled/')"
+    if command -v systemctl >/dev/null 2>&1; then
+        service_load="$(systemctl show synapse-kpatch-autoload.service -p LoadState --value 2>/dev/null || true)"
+        if [ "$service_load" = not-found ]; then
+            echo "Kpatch autoload service: not installed"
+        elif [ -z "$service_load" ]; then
+            if [ -f /usr/lib/systemd/system/synapse-kpatch-autoload.service ] || [ -f /etc/systemd/system/synapse-kpatch-autoload.service ]; then
+                echo "Kpatch autoload service: unavailable (systemd manager is not responding)"
+            else
+                echo "Kpatch autoload service: not installed"
+            fi
+        else
+            service_enabled="$(systemctl is-enabled synapse-kpatch-autoload.service 2>/dev/null || true)"
+            service_active="$(systemctl show synapse-kpatch-autoload.service -p ActiveState --value 2>/dev/null || true)"
+            service_sub="$(systemctl show synapse-kpatch-autoload.service -p SubState --value 2>/dev/null || true)"
+            service_result="$(systemctl show synapse-kpatch-autoload.service -p Result --value 2>/dev/null || true)"
+            echo "Kpatch autoload service: installed; ${service_enabled:-unknown}; ${service_active:-unknown} (${service_sub:-unknown}); last result ${service_result:-unknown}"
+        fi
     else
-        echo "Kernel build config: missing ($config)"
+        echo "Kpatch autoload service: unavailable (systemctl is not installed)"
+    fi
+    tool_path="$(command -v synapse-tweaks 2>/dev/null || readlink -f "$0")"
+    echo "Kpatch tool: running ($tool_path)"
+    config="$(find_kernel_config "$build_dir" 2>/dev/null || true)"
+    if [ -n "$config" ]; then
+        livepatch_config="$(read_kernel_config_option "$config" CONFIG_LIVEPATCH)"
+        klp_build_config="$(read_kernel_config_option "$config" CONFIG_KLP_BUILD)"
+        echo "Kernel config source: $config"
+        echo "CONFIG_LIVEPATCH: ${livepatch_config:-not enabled}"
+        echo "CONFIG_KLP_BUILD: ${klp_build_config:-not enabled}"
+    else
+        echo "Kernel config source: unavailable"
+        echo "CONFIG_LIVEPATCH: unknown"
+        echo "CONFIG_KLP_BUILD: unknown"
     fi
     echo "Automatic building: $( [ -f "$AUTO_STATE" ] && echo enabled || echo disabled )"
     echo "Automatic loading:   $( [ -f "$AUTOLOAD_STATE" ] && echo enabled || echo disabled )"
     echo "Source patches for this kernel:"
-    list_source_patches | sed 's/^/  /' || true
+    source_patches="$(list_source_patches)"
+    if [ -n "$source_patches" ]; then printf '%s\n' "$source_patches" | sed 's/^/  /'; else echo "  none found"; fi
     echo "Built modules for this kernel:"
-    list_modules | sed 's/^/  /' || true
-    if [ -d /sys/kernel/livepatch ]; then
-        echo "Loaded livepatches:"
-        find /sys/kernel/livepatch -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort
-    else
-        echo "Loaded livepatches: livepatch interface unavailable"
+    built_modules="$(list_modules)"
+    if [ -n "$built_modules" ]; then printf '%s\n' "$built_modules" | sed 's/^/  /'; else echo "  none found"; fi
+    if [ ! -d /sys/kernel/livepatch ]; then
+        echo "Livepatch interface: unavailable"
+        echo "Livepatches: unavailable"
+        echo "Livepatch summary: unavailable"
+        return 0
     fi
+
+    echo "Livepatch interface: available"
+    local entry name state found=0 active_count=0 stopped_count=0 unknown_count=0
+    while IFS= read -r -d '' entry; do
+        [ -d "$entry" ] || continue
+        found=1
+        name="${entry##*/}"
+        if [ -r "$entry/enabled" ]; then
+            case "$(<"$entry/enabled")" in
+                1) state=enabled ;;
+                0) state=disabled ;;
+                *) state="unknown ($(<"$entry/enabled"))" ;;
+            esac
+        else
+            state="state unavailable"
+        fi
+        case "$state" in
+            enabled) active_count=$((active_count + 1)) ;;
+            disabled) stopped_count=$((stopped_count + 1)) ;;
+            *) unknown_count=$((unknown_count + 1)) ;;
+        esac
+        printf 'Livepatch: %s (%s)\n' "$name" "$state"
+    done < <(find /sys/kernel/livepatch -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+    if [ "$found" -eq 0 ]; then
+        echo "Livepatches: none loaded"
+    fi
+    echo "Livepatch summary: active=$active_count stopped=$stopped_count unknown=$unknown_count"
 }
 
 find_build_dir() {
@@ -78,6 +135,32 @@ find_build_dir() {
         return 0
     done
     return 1
+}
+
+find_kernel_config() {
+    local build_dir="${1:-}" candidate
+    for candidate in \
+        "/proc/config.gz" \
+        "/boot/config-$KERNEL_RELEASE" \
+        "/usr/lib/modules/$KERNEL_RELEASE/config" \
+        "${build_dir:+$build_dir/.config}"; do
+        [ -n "$candidate" ] && [ -r "$candidate" ] || continue
+        if [[ "$candidate" != *.gz ]] || command -v zcat >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+read_kernel_config_option() {
+    local config="$1" option="$2" value
+    if [[ "$config" == *.gz ]]; then
+        value="$(zcat "$config" | sed -n "s/^${option}=//p" | head -n1)"
+    else
+        value="$(sed -n "s/^${option}=//p" "$config" | head -n1)"
+    fi
+    printf '%s' "${value:-not enabled}"
 }
 
 find_klp_build() {

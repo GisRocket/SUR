@@ -225,19 +225,91 @@ cmd_regrub() {
 }
 
 cmd_status() {
-    local sb vdir
+    local sb vdir enrolled grub_status k kernel_count=0 boot_entry
     # The key directory is root-only: without root every key check would wrongly say "missing".
     [ "$(id -u)" -eq 0 ] || die "run as root for a complete status: sudo synapse-secureboot status"
-    sb="$(mokutil --sb-state 2>&1 | head -n 1 || true)"
     vdir="$(vendor_dir)"
-    echo "Secure Boot (firmware) : ${sb:-unknown}"
+
+    if command -v mokutil >/dev/null 2>&1; then
+        sb="$(mokutil --sb-state 2>&1 | head -n 1 || true)"
+        echo "Secure Boot (firmware) : ${sb:-unknown}"
+    else
+        echo "Secure Boot (firmware) : unavailable (mokutil is not installed)"
+    fi
     echo "Chain enabled          : $([ -f "$STATE" ] && echo "yes ($(cat "$STATE"))" || echo no)"
     echo "Local MOK key          : $([ -f "$MOK_DIR/MOK.key" ] && echo present || echo missing)"
-    [ -f "$MOK_DIR/MOK.cer" ] && echo "MOK key enrolled       : $(key_enrolled && echo yes || echo no)"
-    echo "shim on ESP            : $([ -f "$vdir/shimx64.efi" ] && echo yes || echo no)"
-    echo "GRUB signed            : $([ -f "$vdir/grubx64.efi" ] && [ -f "$MOK_DIR/MOK.crt" ] && is_signed "$vdir/grubx64.efi" && echo yes || echo no)"
-    local k; for k in /boot/vmlinuz-* /RECOVERY/boot/vmlinuz-*; do [ -f "$k" ] || continue; echo "kernel $k signed: $(is_signed "$k" && echo yes || echo no)"; done
-    echo "UEFI entry             : $(boot_num_for_label | head -n 1 | sed 's/^/Boot/;s/^$/none/')"
+    if [ ! -f "$MOK_DIR/MOK.cer" ]; then
+        enrolled="not available (MOK certificate is missing)"
+    elif ! command -v mokutil >/dev/null 2>&1; then
+        enrolled="unavailable (mokutil is not installed)"
+    else
+        local enroll_output
+        enroll_output="$(mokutil --test-key "$MOK_DIR/MOK.cer" 2>&1 || true)"
+        case "$enroll_output" in
+            *"is already enrolled"*) enrolled=yes ;;
+            *"not enrolled"*) enrolled=no ;;
+            *) enrolled="unknown${enroll_output:+ ($enroll_output)}" ;;
+        esac
+    fi
+    echo "MOK key enrolled       : $enrolled"
+    if [ -f "$vdir/shimx64.efi" ]; then
+        echo "shim on ESP            : yes ($vdir/shimx64.efi)"
+    elif [ -d "$ESP" ]; then
+        echo "shim on ESP            : no"
+    else
+        echo "shim on ESP            : unavailable (ESP is not mounted at $ESP)"
+    fi
+
+    if [ ! -f "$vdir/grubx64.efi" ]; then
+        grub_status="not present ($vdir/grubx64.efi)"
+    elif [ ! -f "$MOK_DIR/MOK.crt" ]; then
+        grub_status="unavailable (MOK certificate is missing)"
+    elif ! command -v sbverify >/dev/null 2>&1; then
+        grub_status="unavailable (sbverify is not installed)"
+    elif is_signed "$vdir/grubx64.efi"; then
+        grub_status=yes
+    else
+        grub_status=no
+    fi
+    echo "GRUB signed            : $grub_status"
+
+    if command -v sbverify >/dev/null 2>&1 && [ -f "$MOK_DIR/MOK.crt" ]; then
+        for k in /boot/vmlinuz-* /boot/Image /RECOVERY/boot/vmlinuz-*; do
+            [ -f "$k" ] || continue
+            kernel_count=$((kernel_count + 1))
+            if is_signed "$k"; then
+                echo "Kernel signed          : yes ($k)"
+            else
+                echo "Kernel signed          : no ($k)"
+            fi
+        done
+    else
+        for k in /boot/vmlinuz-* /boot/Image /RECOVERY/boot/vmlinuz-*; do
+            [ -f "$k" ] || continue
+            kernel_count=$((kernel_count + 1))
+            echo "Kernel signed          : unavailable ($k; sbverify or MOK certificate missing)"
+        done
+    fi
+    [ "$kernel_count" -gt 0 ] || echo "Kernel signatures      : no kernels found"
+
+    if [ ! -d /sys/firmware/efi ]; then
+        boot_entry="unavailable (not booted in UEFI mode)"
+    elif ! command -v efibootmgr >/dev/null 2>&1; then
+        boot_entry="unavailable (efibootmgr is not installed)"
+    else
+        boot_entry="$(boot_num_for_label 2>/dev/null | head -n 1 || true)"
+        [ -n "$boot_entry" ] && boot_entry="Boot$boot_entry" || boot_entry=none
+    fi
+    echo "UEFI entry             : $boot_entry"
+    local tool_states=()
+    for k in mokutil sbverify efibootmgr sbsign grub-install openssl; do
+        if command -v "$k" >/dev/null 2>&1; then
+            tool_states+=("$k=available")
+        else
+            tool_states+=("$k=missing")
+        fi
+    done
+    printf 'Secure Boot tools      : %s\n' "${tool_states[*]}"
 }
 
 cmd="${1:-status}"

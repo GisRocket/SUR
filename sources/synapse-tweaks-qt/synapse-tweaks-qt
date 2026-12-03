@@ -62,25 +62,35 @@ def parse_fields(output):
     return fields
 
 
-def section_items(output, heading):
-    lines = output.splitlines()
-    for index, line in enumerate(lines):
-        if not line.startswith(heading):
-            continue
-        first_value = line[len(heading):].strip()
-        if "unavailable" in first_value.lower():
-            return [], first_value
-        items = [first_value] if first_value else []
-        for following in lines[index + 1:]:
-            if not following.strip():
-                if items:
-                    break
-                continue
-            if not following.startswith((" ", "\t")):
-                break
-            items.append(following.strip())
-        return items, ""
-    return [], ""
+def parse_livepatches(output):
+    interface = "unknown"
+    patches = []
+    none_loaded = False
+    legacy_section = False
+    for line in output.splitlines():
+        if line.startswith("Livepatch interface:"):
+            interface = line.partition(":")[2].strip().lower()
+            legacy_section = False
+        elif line.startswith("Livepatch:"):
+            name, separator, state = line.partition(":")[2].strip().partition(" (")
+            if separator and state.endswith(")"):
+                patches.append((name.strip(), state[:-1].strip().lower()))
+            legacy_section = False
+        elif line.strip().lower() in ("livepatches: none loaded", "loaded livepatches: none loaded"):
+            none_loaded = True
+            legacy_section = False
+        elif line.startswith("Loaded livepatches:"):
+            legacy = line.partition(":")[2].strip()
+            if "unavailable" in legacy.lower():
+                interface = "unavailable"
+            elif legacy and legacy.lower() not in ("none", "none loaded"):
+                patches.append((legacy, "enabled"))
+            legacy_section = not legacy
+        elif legacy_section and line.startswith((" ", "\t")) and line.strip():
+            patches.append((line.strip(), "enabled"))
+        elif line.strip():
+            legacy_section = False
+    return interface, patches, none_loaded
 
 
 class SynapseTweaks(QMainWindow):
@@ -369,12 +379,12 @@ class SynapseTweaks(QMainWindow):
 
     def run_secureboot(self, action, ask=True):
         self.run_tool(
-            "synapse-tweaks", ["secureboot", action], ask=ask, target="secure", status_query=(action == "status")
+            "synapse-secureboot", [action], ask=ask, target="secure", status_query=(action == "status")
         )
 
     def run_tool(self, program, args, ask=True, target="live", status_query=False):
-        if ask and args[:2] in (["secureboot", "enable"], ["secureboot", "disable"]):
-            action = "enable" if args[1] == "enable" else "disable"
+        if ask and program == "synapse-secureboot" and args[:1] in (["enable"], ["disable"]):
+            action = args[0]
             result = QMessageBox.warning(
                 self,
                 "Change Secure Boot chain",
@@ -444,7 +454,7 @@ class SynapseTweaks(QMainWindow):
             if message.get("ready"):
                 self.helper_ready = True
                 self.pending_commands = [
-                    {"argv": ["synapse-tweaks", "secureboot", "status"], "target": "secure", "status_query": True},
+                    {"argv": ["synapse-secureboot", "status"], "target": "secure", "status_query": True},
                     {"argv": ["synapse-tweaks", "info"], "target": "live", "status_query": True},
                 ] + self.pending_commands
                 self.send_next_command()
@@ -477,7 +487,7 @@ class SynapseTweaks(QMainWindow):
             self.apply_status_output(target, output, success)
         elif success:
             self.set_status(target, "Complete", "Operation finished successfully. Refreshing system state…", tone="success")
-            refresh = ["synapse-tweaks", "info"] if target == "live" else ["synapse-tweaks", "secureboot", "status"]
+            refresh = ["synapse-tweaks", "info"] if target == "live" else ["synapse-secureboot", "status"]
             self.pending_commands.insert(0, {"argv": refresh, "target": target, "status_query": True})
         else:
             self.set_status(target, "Action failed", f"The operation exited with code {code}.", tone="danger")
@@ -516,8 +526,11 @@ class SynapseTweaks(QMainWindow):
 
     def apply_status_output(self, target, output, success):
         if not success:
-            summary = "Could not read system status. Check permissions and the activity log."
-            self.set_status(target, "Status unavailable", summary, tone="warning")
+            message = output.strip().splitlines()[-1] if output.strip() else "No details were returned."
+            unavailable_tool = "not installed" in output.lower() or "not available in the system path" in output.lower()
+            badge = "Tool unavailable" if unavailable_tool else "Status unavailable"
+            summary = f"Could not read system status: {message}"
+            self.set_status(target, badge, summary, tone="warning")
             return
 
         fields = parse_fields(output)
@@ -527,36 +540,64 @@ class SynapseTweaks(QMainWindow):
             self.apply_secureboot_status(fields)
 
     def apply_livepatch_status(self, output, fields):
-        loaded, unavailable = section_items(output, "Loaded livepatches:")
+        interface, patches, none_loaded = parse_livepatches(output)
         kernel = fields.get("kernel", "Unknown kernel")
         build = fields.get("config_livepatch", "unknown")
         klp_build = fields.get("config_klp_build", "unknown")
         auto_build = fields.get("automatic building", "unknown")
         auto_load = fields.get("automatic loading", "unknown")
+        kpatch_tool = fields.get("kpatch tool", "unknown")
+        service = fields.get("kpatch autoload service", "unknown")
+        build_tree = fields.get("kernel build tree", "unknown")
+        klp_builder = fields.get("klp-build", "unknown")
 
         for toggle, state in ((self.auto_build_toggle, auto_build), (self.auto_load_toggle, auto_load)):
             blocker = QSignalBlocker(toggle)
             toggle.setChecked(state.lower() == "enabled")
             del blocker
 
-        if unavailable:
-            self.set_status("live", "Unavailable", unavailable, f"{kernel} · livepatch interface not present", "warning")
-        elif loaded:
-            count = len(loaded)
-            noun = "patch" if count == 1 else "patches"
+        context = (
+            f"{kernel} · kernel livepatch={build} · build support={klp_build} · kpatch tool={kpatch_tool} · "
+            f"build tree={build_tree} · klp-build={klp_builder} · autoload service={service} · "
+            f"auto-build={auto_build} · auto-load={auto_load}"
+        )
+        if kpatch_tool == "missing":
+            self.set_status("live", "Kpatch unavailable", "The synapse-tweaks command is not available in the system PATH.", context, "warning")
+        elif interface == "unavailable":
+            self.set_status("live", "Kernel support unavailable", "The running kernel does not expose the livepatch interface.", context, "warning")
+        elif patches:
+            enabled = [(name, state) for name, state in patches if state == "enabled"]
+            disabled = [(name, state) for name, state in patches if state == "disabled"]
+            unknown = [(name, state) for name, state in patches if state not in ("enabled", "disabled")]
+            active_count = len(enabled)
+            details = []
+            if enabled:
+                details.append(f"Running: {', '.join(name for name, _ in enabled)}")
+            if disabled:
+                details.append(f"Stopped: {', '.join(name for name, _ in disabled)}")
+            if unknown:
+                details.append(f"State unavailable: {', '.join(name for name, _ in unknown)}")
+            if enabled and not disabled and not unknown:
+                badge, tone = f"{active_count} active", "success"
+            elif disabled and not enabled and not unknown:
+                badge, tone = "Stopped", "warning"
+            elif enabled or disabled:
+                badge, tone = "Mixed state", "warning"
+            else:
+                badge, tone = "Status incomplete", "warning"
             self.set_status(
-                "live", f"{count} active", f"{count} livepatch {noun} currently loaded.",
-                f"{kernel} · {', '.join(loaded)}", "success"
+                "live", badge, "; ".join(details) or "Livepatches are present, but their state could not be read.",
+                context, tone
             )
-        elif build.strip().lower() != "y" or klp_build.strip().lower() != "y":
+        elif none_loaded or interface == "available":
             self.set_status(
-                "live", "Needs attention", "This kernel does not report the required livepatch build options.",
-                f"{kernel} · CONFIG_LIVEPATCH={build} · CONFIG_KLP_BUILD={klp_build}", "warning"
+                "live", "No patches loaded", "The kernel livepatch interface is available, but no patches are loaded. The autoload service state is shown below.",
+                context, "neutral"
             )
         else:
             self.set_status(
-                "live", "No active patches", "The livepatch interface is ready; no patches are currently loaded.",
-                f"{kernel} · auto-build {auto_build} · auto-load {auto_load}", "neutral"
+                "live", "Status unavailable", "The status output did not include livepatch information. Refresh to try again.",
+                context, "warning"
             )
 
     def apply_secureboot_status(self, fields):
@@ -564,6 +605,15 @@ class SynapseTweaks(QMainWindow):
         chain = fields.get("chain enabled", "unknown").lower()
         mok = fields.get("local mok key", "unknown").lower()
         enrolled = fields.get("mok key enrolled", "not reported").lower()
+        shim = fields.get("shim on esp", "not reported").lower()
+        grub = fields.get("grub signed", "not reported").lower()
+        uefi = fields.get("uefi entry", "not reported").lower()
+        tools = fields.get("secure boot tools", "not reported")
+        missing_tools = [
+            item.split("=", 1)[0]
+            for item in tools.split()
+            if item.endswith("=missing")
+        ]
         firmware_text = firmware.lower()
         if "enabled" in firmware_text:
             firmware_state = "enabled"
@@ -572,9 +622,13 @@ class SynapseTweaks(QMainWindow):
         else:
             firmware_state = "unknown"
 
-        if chain.startswith("yes"):
+        if missing_tools and not chain.startswith("yes"):
+            tone, badge, detail = "warning", "Tools unavailable", f"Some Secure Boot checks need these tools: {', '.join(missing_tools)}."
+        elif chain.startswith("yes"):
             if enrolled == "yes":
                 tone, badge, detail = "success", "Chain enabled", "Synapse’s signed boot chain is configured and the MOK key is enrolled."
+                if missing_tools:
+                    tone, detail = "warning", f"The boot chain is enabled; these checks are unavailable: {', '.join(missing_tools)}."
             elif enrolled == "no":
                 tone, badge, detail = "warning", "Key enrollment needed", "The boot chain is enabled, but the MOK key is not enrolled yet."
             else:
@@ -588,7 +642,10 @@ class SynapseTweaks(QMainWindow):
         else:
             tone, badge, detail = "neutral", "Chain disabled", "The Synapse signed boot chain is currently disabled."
 
-        context = f"{firmware} · MOK key {mok} · enrollment {enrolled}"
+        context = (
+            f"{firmware} · MOK key {mok} · enrollment {enrolled} · shim {shim} · GRUB signed {grub} · "
+            f"UEFI entry {uefi} · tools: {tools}"
+        )
         self.set_status("secure", badge, detail, context, tone)
 
 
