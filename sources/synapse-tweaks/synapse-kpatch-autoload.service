@@ -1,0 +1,12 @@
+[Unit]
+Description=Load locally built Synapse kernel livepatch modules
+After=systemd-modules-load.service
+ConditionPathExists=/var/lib/synapse/livepatch/auto-load.enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env synapse-tweaks autoload-service
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

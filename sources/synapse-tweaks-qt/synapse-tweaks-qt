@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Synapse Tweaks: desktop controls for livepatch and Secure Boot status."""
+
+import shutil
+import sys
+
+from PyQt6.QtCore import QProcess
+from PyQt6.QtWidgets import (
+    QApplication, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    QPushButton, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
+)
+
+
+class SynapseTweaks(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Synapse Tweaks")
+        self.resize(760, 560)
+        self.process = None
+
+        tabs = QTabWidget()
+        self.setCentralWidget(tabs)
+
+        live = QWidget()
+        live_layout = QVBoxLayout(live)
+        live_layout.addWidget(QLabel(
+            "Kernel livepatches need a reviewed source patch for the exact running kernel. "
+            "The app does not invent patches. Automatic mode only processes supplied patches."
+        ))
+        actions = QHBoxLayout()
+        for label, args in [
+            ("Enable automatic mode", ["enable"]),
+            ("Default / disable automatic mode", ["default"]),
+            ("Build supplied patch", ["build"]),
+            ("Load built patches", ["load"]),
+            ("Unload patches", ["unload"]),
+            ("Refresh", ["info"]),
+        ]:
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, a=args: self.run_tool("synapse-tweaks", a))
+            actions.addWidget(button)
+        live_layout.addLayout(actions)
+
+        toggles = QHBoxLayout()
+        for label, args in [
+            ("Auto-build: enable", ["auto-build", "enable"]),
+            ("Auto-build: disable", ["auto-build", "disable"]),
+            ("Auto-load: enable", ["auto-load", "enable"]),
+            ("Auto-load: disable", ["auto-load", "disable"]),
+        ]:
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, a=args: self.run_tool("synapse-tweaks", a))
+            toggles.addWidget(button)
+        live_layout.addLayout(toggles)
+        self.live_output = QPlainTextEdit()
+        self.live_output.setReadOnly(True)
+        live_layout.addWidget(self.live_output, 1)
+        tabs.addTab(live, "Livepatches")
+
+        secure = QWidget()
+        secure_layout = QVBoxLayout(secure)
+        secure_layout.addWidget(QLabel(
+            "Secure Boot uses Synapse's local MOK key. Firmware Secure Boot itself must be changed in UEFI settings."
+        ))
+        secure_actions = QHBoxLayout()
+        for label, action in [
+            ("Status", "status"), ("Enable chain", "enable"),
+            ("Set default entry", "default"), ("Disable chain", "disable"),
+            ("Enroll key", "enroll"),
+        ]:
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, a=action: self.run_secureboot(a))
+            secure_actions.addWidget(button)
+        secure_layout.addLayout(secure_actions)
+        self.secure_output = QPlainTextEdit()
+        self.secure_output.setReadOnly(True)
+        secure_layout.addWidget(self.secure_output, 1)
+        tabs.addTab(secure, "Secure Boot")
+
+        self.run_tool("synapse-tweaks", ["info"], ask=False)
+        self.run_secureboot("status", ask=False)
+
+    def run_secureboot(self, action, ask=True):
+        self.run_tool("synapse-tweaks", ["secureboot", action], ask=ask, target="secure")
+
+    def run_tool(self, program, args, ask=True, target="live"):
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Synapse Tweaks", "Wait for the current operation to finish.")
+            return
+        if ask and program == "synapse-tweaks" and args[:2] in (
+            ["secureboot", "enable"], ["secureboot", "disable"]
+        ):
+            action = "enable" if args[1] == "enable" else "disable"
+            result = QMessageBox.warning(
+                self, "Secure Boot change",
+                f"This will {action} the Synapse Secure Boot boot chain. You may need to change firmware settings separately. "
+                "On a dual-boot PC, keep your Windows recovery key available. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if result != QMessageBox.StandardButton.Yes:
+                return
+        pkexec = shutil.which("pkexec")
+        if not pkexec:
+            QMessageBox.critical(self, "Synapse Tweaks", "pkexec is not installed.")
+            return
+        command = [shutil.which("synapse-tweaks") or "/usr/bin/synapse-tweaks", *args]
+        self.process = QProcess(self)
+        self.process.setProgram(pkexec)
+        self.process.setArguments(command)
+        self.process.setProperty("target", target)
+        self.process.readyReadStandardOutput.connect(self.collect_output)
+        self.process.readyReadStandardError.connect(self.collect_output)
+        self.process.finished.connect(self.finished)
+        getattr(self, f"{target}_output").appendPlainText(f"$ {' '.join(command)}")
+        self.process.start()
+
+    def collect_output(self):
+        target = self.process.property("target")
+        output = getattr(self, f"{target}_output")
+        data = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
+        data += bytes(self.process.readAllStandardError()).decode(errors="replace")
+        if data:
+            output.appendPlainText(data.rstrip())
+
+    def finished(self, code, _status):
+        self.collect_output()
+        target = self.process.property("target")
+        getattr(self, f"{target}_output").appendPlainText(f"Finished with exit code {code}.\n")
+        self.process = None
+
+
+app = QApplication(sys.argv)
+window = SynapseTweaks()
+window.show()
+sys.exit(app.exec())

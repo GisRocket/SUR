@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Manage approved Linux livepatch source patches for the currently installed kernel.
+# This tool never invents patches: files must be reviewed source diffs in
+# /usr/share/synapse-tweaks/patches/<kernel-release>/ and must target uname -r.
+set -Eeuo pipefail
+
+PATCH_ROOT=/usr/share/synapse-tweaks/patches
+STATE_DIR=/var/lib/synapse/livepatch
+AUTO_STATE="$STATE_DIR/auto-build.enabled"
+AUTOLOAD_STATE="$STATE_DIR/auto-load.enabled"
+KERNEL_RELEASE="$(uname -r)"
+
+log() { printf '[synapse-kpatch] %s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run with sudo: synapse-tweaks $*"; }
+safe_name() { [[ "$1" =~ ^[A-Za-z0-9._+-]+$ ]]; }
+
+ensure_dirs() {
+    install -d -o root -g root -m 0755 "$PATCH_ROOT" "$STATE_DIR" "$STATE_DIR/modules"
+}
+
+patch_dir() { printf '%s/%s\n' "$PATCH_ROOT" "$KERNEL_RELEASE"; }
+module_dir() { printf '%s/%s\n' "$STATE_DIR/modules" "$KERNEL_RELEASE"; }
+
+list_source_patches() {
+    local dir; dir="$(patch_dir)"
+    [ -d "$dir" ] || return 0
+    find "$dir" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -printf '%f\n' | sort
+}
+
+list_modules() {
+    local dir; dir="$(module_dir)"
+    [ -d "$dir" ] || return 0
+    find "$dir" -maxdepth 1 -type f -name '*.ko*' -printf '%f\n' | sort
+}
+
+module_files() {
+    local dir; dir="$(module_dir)"
+    [ -d "$dir" ] || return 0
+    find "$dir" -maxdepth 1 -type f -name '*.ko*' -print0 | sort -z
+}
+
+cmd_info() {
+    local arch build_dir config klp_script
+    arch="$(uname -m)"
+    echo "Kernel: $KERNEL_RELEASE ($arch)"
+    build_dir="$(find_build_dir 2>/dev/null || true)"
+    klp_script="$(find_klp_build 2>/dev/null || true)"
+    echo "Kernel build tree: ${build_dir:-missing for $KERNEL_RELEASE}"
+    echo "klp-build: ${klp_script:-missing}"
+    config="${build_dir:+$build_dir/.config}"
+    if [ -r "$config" ]; then
+        echo "CONFIG_LIVEPATCH: $(sed -n 's/^CONFIG_LIVEPATCH=//p' "$config" | head -n1 | sed 's/^$/not enabled/')"
+        echo "CONFIG_KLP_BUILD: $(sed -n 's/^CONFIG_KLP_BUILD=//p' "$config" | head -n1 | sed 's/^$/not enabled/')"
+    else
+        echo "Kernel build config: missing ($config)"
+    fi
+    echo "Automatic building: $( [ -f "$AUTO_STATE" ] && echo enabled || echo disabled )"
+    echo "Automatic loading:   $( [ -f "$AUTOLOAD_STATE" ] && echo enabled || echo disabled )"
+    echo "Source patches for this kernel:"
+    list_source_patches | sed 's/^/  /' || true
+    echo "Built modules for this kernel:"
+    list_modules | sed 's/^/  /' || true
+    if [ -d /sys/kernel/livepatch ]; then
+        echo "Loaded livepatches:"
+        find /sys/kernel/livepatch -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort
+    else
+        echo "Loaded livepatches: livepatch interface unavailable"
+    fi
+}
+
+find_build_dir() {
+    local candidate
+    for candidate in "/usr/lib/modules/$KERNEL_RELEASE/build" "/usr/src/linux-$KERNEL_RELEASE"; do
+        [ -f "$candidate/.config" ] && [ -f "$candidate/vmlinux" ] && [ -x "$candidate/Makefile" -o -f "$candidate/Makefile" ] || continue
+        (cd "$candidate" && make -s kernelrelease 2>/dev/null) | grep -Fxq "$KERNEL_RELEASE" || continue
+        printf '%s\n' "$(readlink -f "$candidate")"
+        return 0
+    done
+    return 1
+}
+
+find_klp_build() {
+    local build_dir
+    build_dir="$(find_build_dir)" || return 1
+    if [ -x "$build_dir/scripts/livepatch/klp-build" ]; then
+        printf '%s\n' "$build_dir/scripts/livepatch/klp-build"
+    elif command -v klp-build >/dev/null 2>&1; then
+        command -v klp-build
+    else
+        return 1
+    fi
+}
+
+cmd_build() {
+    need_root build
+    local dir patch base out build_dir klp_script mode owner
+    dir="$(patch_dir)"; out="$(module_dir)"
+    [ -d "$dir" ] || die "no reviewed patches found for $KERNEL_RELEASE in $dir"
+    build_dir="$(find_build_dir)" || die "full, matching kernel build tree with .config and vmlinux is required for $KERNEL_RELEASE"
+    klp_script="$(find_klp_build)" || die "klp-build is missing from the matching kernel build tree"
+    grep -Eq '^CONFIG_LIVEPATCH=y$' "$build_dir/.config" || die "kernel was built without CONFIG_LIVEPATCH=y"
+    grep -Eq '^CONFIG_KLP_BUILD=y$' "$build_dir/.config" || die "kernel was built without CONFIG_KLP_BUILD=y"
+    install -d -o root -g root -m 0755 "$out"
+    while IFS= read -r -d '' patch; do
+        base="$(basename "$patch")"
+        safe_name "$base" || die "unsafe patch filename: $base"
+        [ ! -L "$patch" ] || die "patch symlinks are not accepted: $patch"
+        owner="$(stat -c %u "$patch")"; mode="$(stat -c %a "$patch")"
+        [ "$owner" = 0 ] || die "patch must be owned by root: $patch"
+        (( (8#$mode & 0022) == 0 )) || die "patch must not be group/world writable: $patch"
+        log "building $base for $KERNEL_RELEASE with $klp_script"
+        (cd "$build_dir" && "$klp_script" --output="$out/${base%.*}.ko" "$patch") || die "klp-build failed for $base"
+        chmod 0644 "$out/${base%.*}.ko"
+        log "built $out/${base%.*}.ko"
+    done < <(find "$dir" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -print0 | sort -z)
+    [ -n "$(list_source_patches)" ] || die "no .patch/.diff files for $KERNEL_RELEASE"
+    if [ -f "$AUTOLOAD_STATE" ]; then cmd_load; fi
+}
+
+cmd_load() {
+    need_root load
+    local f rc=0
+    [ -d "$(module_dir)" ] || die "no built livepatch modules for $KERNEL_RELEASE"
+    command -v insmod >/dev/null 2>&1 || die "insmod is not available"
+    local build_dir sign_file sb_state mok_key=/var/lib/synapse/mok/MOK.key mok_cert=/var/lib/synapse/mok/MOK.crt
+    sb_state="$(mokutil --sb-state 2>/dev/null || true)"
+    while IFS= read -r -d '' f; do
+        safe_name "$(basename "$f")" || die "unsafe module filename: $f"
+        if command -v modinfo >/dev/null 2>&1; then
+            modinfo -F vermagic "$f" | awk -v k="$KERNEL_RELEASE" '$1 != k { exit 1 }' || die "module does not match running kernel: $f"
+        fi
+        if [[ "$sb_state" == *"SecureBoot enabled"* ]]; then
+            build_dir="$(find_build_dir)" || die "matching kernel build tree is required to sign modules for Secure Boot"
+            sign_file="$build_dir/scripts/sign-file"
+            [ -x "$sign_file" ] && [ -f "$mok_key" ] && [ -f "$mok_cert" ] || die "Secure Boot is active; a local MOK key and kernel sign-file are required"
+            "$sign_file" sha256 "$mok_key" "$mok_cert" "$f" || die "could not sign $f for Secure Boot"
+        fi
+        if ! insmod "$f"; then log "could not load $f"; rc=1; else log "loaded $(basename "$f")"; fi
+    done < <(module_files)
+    [ "$rc" -eq 0 ] || return "$rc"
+    [ -n "$(list_modules)" ] || die "no module files found"
+}
+
+cmd_unload() {
+    need_root unload
+    local f mod rc=0
+    while IFS= read -r -d '' f; do
+        mod="$(basename "$f")"; mod="${mod%%.ko*}"; mod="${mod//-/_}"
+        if ! rmmod "$mod"; then log "could not unload $mod"; rc=1; else log "unloaded $mod"; fi
+    done < <(module_files)
+    return "$rc"
+}
+
+cmd_toggle() {
+    local kind="$1" value="$2" file
+    need_root "$kind $value"
+    ensure_dirs
+    case "$value" in
+        enable) ensure_dirs; : > "$STATE_DIR/$kind.enabled"; chmod 0644 "$STATE_DIR/$kind.enabled"; log "$kind enabled" ;;
+        disable) rm -f "$STATE_DIR/$kind.enabled"; log "$kind disabled" ;;
+        *) die "expected enable or disable" ;;
+    esac
+}
+
+cmd_default() {
+    need_root default
+    ensure_dirs
+    rm -f "$AUTO_STATE" "$AUTOLOAD_STATE"
+    systemctl disable --now synapse-kpatch-autoload.service >/dev/null 2>&1 || true
+    log "default mode: automatic build/load disabled; manual commands remain available"
+}
+
+cmd_auto_build() {
+    local value="$1"
+    need_root "auto-build $value"
+    ensure_dirs
+    case "$value" in
+        enable) ensure_dirs; : > "$AUTO_STATE"; chmod 0644 "$AUTO_STATE"; log "automatic build enabled for root-owned patches matching the running kernel" ;;
+        disable) rm -f "$AUTO_STATE"; log "automatic build disabled" ;;
+        *) die "expected enable or disable" ;;
+    esac
+}
+
+cmd_auto_load() {
+    local value="$1"
+    need_root "auto-load $value"
+    ensure_dirs
+    case "$value" in
+        enable)
+            : > "$AUTOLOAD_STATE"; chmod 0644 "$AUTOLOAD_STATE"
+            systemctl enable --now synapse-kpatch-autoload.service >/dev/null 2>&1 || true
+            log "automatic load enabled for locally built modules"
+            ;;
+        disable)
+            rm -f "$AUTOLOAD_STATE"
+            systemctl disable --now synapse-kpatch-autoload.service >/dev/null 2>&1 || true
+            log "automatic load disabled"
+            ;;
+        *) die "expected enable or disable" ;;
+    esac
+}
+
+cmd_hook() {
+    [ "$(id -u)" -eq 0 ] || exit 0
+    [ -f "$AUTO_STATE" ] || exit 0
+    log "kernel package changed; checking supplied patches for running kernel $KERNEL_RELEASE"
+    cmd_build || log "livepatch build skipped or failed; normal kernel reboot remains required"
+    exit 0
+}
+
+cmd_autoload_service() {
+    [ -f "$AUTOLOAD_STATE" ] || exit 0
+    exec "$0" load
+}
+
+cmd="${1:-info}"
+case "$cmd" in
+    enable) cmd_auto_build enable ;;
+    disable) cmd_default ;;
+    default) cmd_default ;;
+    info|status) cmd_info ;;
+    build) cmd_build ;;
+    load) cmd_load ;;
+    unload) cmd_unload ;;
+    auto-build) [ "$#" -eq 2 ] || die "usage: synapse-tweaks auto-build enable|disable"; cmd_auto_build "$2" ;;
+    auto-load) [ "$#" -eq 2 ] || die "usage: synapse-tweaks auto-load enable|disable"; cmd_auto_load "$2" ;;
+    hook) cmd_hook ;;
+    autoload-service) cmd_autoload_service ;;
+    secureboot)
+        shift
+        local secureboot_cmd
+        secureboot_cmd="$(command -v synapse-secureboot)" || die "synapse-secureboot is not installed"
+        exec "$secureboot_cmd" "${1:-status}"
+        ;;
+    *)
+        cat >&2 <<'EOF'
+Usage: synapse-tweaks COMMAND
+  enable | disable | default | info
+  build | load | unload
+  auto-build enable|disable
+  auto-load enable|disable
+  secureboot status|enable|default|disable|enroll
+
+Source patches for the running kernel belong in:
+  /usr/share/synapse-tweaks/patches/$(uname -r)/
+EOF
+        exit 2
+        ;;
+esac

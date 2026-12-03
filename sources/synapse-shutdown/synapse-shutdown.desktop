@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Synapse Shutdown
+Comment=KDE Plasma session power dialog
+Exec=synapse-shutdown
+Icon=system-shutdown
+Terminal=false
+Categories=System;Utility;

@@ -1,0 +1,14 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux
+Target = linux-zen
+Target = linux-cachyos
+Target = linux-aarch64
+
+[Action]
+Description = Checking Synapse livepatch state after kernel package updates
+When = PostTransaction
+Exec = /usr/bin/env synapse-tweaks hook
+NeedsTargets

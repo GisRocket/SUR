@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Synapse Tweaks
+GenericName=System tuning and livepatch management
+Comment=Manage kernel livepatches and Secure Boot
+Exec=synapse-tweaks-qt
+Icon=preferences-system
+Terminal=false
+Categories=Settings;System;Qt;KDE;
