@@ -73,9 +73,11 @@ for arch in x86_64 aarch64; do
     for db_name in sur synapse; do
         rm -f -- \
             "$arch_repo_dir/$db_name.db" \
+            "$arch_repo_dir/$db_name.db.sig" \
             "$arch_repo_dir/$db_name.db.tar.gz" \
             "$arch_repo_dir/$db_name.db.tar.gz.sig" \
             "$arch_repo_dir/$db_name.files" \
+            "$arch_repo_dir/$db_name.files.sig" \
             "$arch_repo_dir/$db_name.files.tar.gz" \
             "$arch_repo_dir/$db_name.files.tar.gz.sig"
     done
@@ -119,6 +121,9 @@ cat > "$public_dir/index.html" <<'EOF'
 <p>See the source repository README for repository setup and signing instructions.</p>
 </html>
 EOF
+
+# This branch serves packages and repository metadata as static files; skip Jekyll processing.
+: > "$public_dir/.nojekyll"
 
 git -C "$public_dir" config user.name "github-actions[bot]"
 git -C "$public_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
