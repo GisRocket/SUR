@@ -96,7 +96,14 @@ cmd_build() {
     need_root build
     local dir patch base out build_dir klp_script mode owner
     dir="$(patch_dir)"; out="$(module_dir)"
-    [ -d "$dir" ] || die "no reviewed patches found for $KERNEL_RELEASE in $dir"
+    if [ ! -d "$dir" ]; then
+        log "no reviewed patches found for $KERNEL_RELEASE; nothing to build"
+        return 0
+    fi
+    if [ -z "$(list_source_patches)" ]; then
+        log "no .patch/.diff files found for $KERNEL_RELEASE; nothing to build"
+        return 0
+    fi
     build_dir="$(find_build_dir)" || die "full, matching kernel build tree with .config and vmlinux is required for $KERNEL_RELEASE"
     klp_script="$(find_klp_build)" || die "klp-build is missing from the matching kernel build tree"
     grep -Eq '^CONFIG_LIVEPATCH=y$' "$build_dir/.config" || die "kernel was built without CONFIG_LIVEPATCH=y"
@@ -114,7 +121,6 @@ cmd_build() {
         chmod 0644 "$out/${base%.*}.ko"
         log "built $out/${base%.*}.ko"
     done < <(find "$dir" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -print0 | sort -z)
-    [ -n "$(list_source_patches)" ] || die "no .patch/.diff files for $KERNEL_RELEASE"
     if [ -f "$AUTOLOAD_STATE" ]; then cmd_load; fi
 }
 
