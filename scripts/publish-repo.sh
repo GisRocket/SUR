@@ -100,6 +100,15 @@ for arch in x86_64 aarch64; do
     else
         repo-add "$arch_repo_dir/sur.db.tar.gz" "${package_files[@]}"
     fi
+
+    # repo-add creates symlinks; GitHub Pages does not serve them reliably.
+    for database_entry in sur.db sur.db.sig sur.files sur.files.sig; do
+        database_path="$arch_repo_dir/$database_entry"
+        if [[ -L "$database_path" ]]; then
+            cp -L -- "$database_path" "$database_path.tmp"
+            mv -f -- "$database_path.tmp" "$database_path"
+        fi
+    done
 done
 
 cat > "$public_dir/index.html" <<'EOF'
