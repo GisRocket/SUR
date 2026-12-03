@@ -45,8 +45,9 @@ jobs:
         env:
           REPO_SIGNING_PRIVATE_KEY: ${{ secrets.REPO_SIGNING_PRIVATE_KEY }}
           REPO_SIGNING_KEY_ID: ${{ secrets.REPO_SIGNING_KEY_ID }}
+          REPO_SIGNING_KEY_PASSPHRASE: ${{ secrets.REPO_SIGNING_KEY_PASSPHRASE }}
         run: |
-          if [[ -z "$REPO_SIGNING_PRIVATE_KEY" && -z "$REPO_SIGNING_KEY_ID" ]]; then
+          if [[ -z "$REPO_SIGNING_PRIVATE_KEY" && -z "$REPO_SIGNING_KEY_ID" && -z "$REPO_SIGNING_KEY_PASSPHRASE" ]]; then
             echo "No signing secrets configured; building unsigned packages."
             exit 0
           fi
@@ -59,6 +60,11 @@ jobs:
           chown builder:builder /tmp/synapse-repo-signing-key.asc
           runuser -u builder -- gpg --batch --import /tmp/synapse-repo-signing-key.asc
           rm -f /tmp/synapse-repo-signing-key.asc
+          if [[ -n "$REPO_SIGNING_KEY_PASSPHRASE" ]]; then
+            printf '%s' "$REPO_SIGNING_KEY_PASSPHRASE" |
+              runuser -u builder -- env HOME=/home/builder REPO_SIGNING_KEY_ID="$REPO_SIGNING_KEY_ID" \
+                "$GITHUB_WORKSPACE/scripts/cache-signing-passphrase.sh"
+          fi
 
       - name: Build -git packages and optional stable packages
         env:
@@ -109,8 +115,9 @@ jobs:
         env:
           REPO_SIGNING_PRIVATE_KEY: ${{ secrets.REPO_SIGNING_PRIVATE_KEY }}
           REPO_SIGNING_KEY_ID: ${{ secrets.REPO_SIGNING_KEY_ID }}
+          REPO_SIGNING_KEY_PASSPHRASE: ${{ secrets.REPO_SIGNING_KEY_PASSPHRASE }}
         run: |
-          if [[ -z "$REPO_SIGNING_PRIVATE_KEY" && -z "$REPO_SIGNING_KEY_ID" ]]; then
+          if [[ -z "$REPO_SIGNING_PRIVATE_KEY" && -z "$REPO_SIGNING_KEY_ID" && -z "$REPO_SIGNING_KEY_PASSPHRASE" ]]; then
             echo "No signing secrets configured; publishing unsigned packages."
             exit 0
           fi
@@ -121,6 +128,10 @@ jobs:
           printf '%s' "$REPO_SIGNING_PRIVATE_KEY" > /tmp/synapse-repo-signing-key.asc
           gpg --batch --import /tmp/synapse-repo-signing-key.asc
           rm -f /tmp/synapse-repo-signing-key.asc
+          if [[ -n "$REPO_SIGNING_KEY_PASSPHRASE" ]]; then
+            printf '%s' "$REPO_SIGNING_KEY_PASSPHRASE" | REPO_SIGNING_KEY_ID="$REPO_SIGNING_KEY_ID" \
+              ./scripts/cache-signing-passphrase.sh
+          fi
 
       - name: Publish pacman database and packages to gh-pages
         env:

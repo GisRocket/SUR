@@ -39,7 +39,11 @@ fi
 
 install -d -m 0755 "$public_dir/repo/x86_64"
 for package_file in "$packages_dir"/*.pkg.tar.zst; do
-    package_name="$(pacman -Qp --print-format '%n' "$package_file")"
+    package_name="$(pacman -Qp --quiet "$package_file")"
+    [[ -n "$package_name" ]] || {
+        echo "Could not read package name from $package_file" >&2
+        exit 1
+    }
     [[ "$package_name" =~ ^[A-Za-z0-9@._+-]+$ ]] || {
         echo "Invalid package name in $package_file" >&2
         exit 1

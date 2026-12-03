@@ -4,6 +4,9 @@ SUR is a pacman repository for Synapse Linux tools. This GitHub repository conta
 build scripts, and GitHub Actions workflow. Actions builds x86_64 packages in an Arch Linux container and publishes
 the packages and pacman database to the `gh-pages` branch for GitHub Pages.
 
+- Source repository: <https://github.com/GisRocket/SUR>
+- Pacman repository: <https://gisrocket.github.io/SUR/repo/x86_64>
+
 ## Repository layout
 
 - `sources/` — source snapshots used to build the packages. These are the maintained package inputs in this repo.
@@ -24,9 +27,8 @@ enable its first-boot service. Audio and zram service units are installed disabl
 2. In **Settings → Pages**, select deployment from the `gh-pages` branch and `/` directory.
 3. In **Settings → Actions → General**, allow GitHub Actions to write repository contents. The publishing job needs
    the `contents: write` permission to update `gh-pages`.
-4. To publish signed packages, create a dedicated GPG signing key and add the two Actions secrets described below.
-   Both secrets must be set together. The workflow can publish unsigned packages for initial checks, but pacman
-   clients configured with `SigLevel = Required TrustedOnly` need signed packages and a signed database.
+4. Create a dedicated GPG signing key and add its Actions secrets described below. Builds without the signing key
+   secrets publish unsigned packages, which will not work with the signed pacman configuration below.
 5. Push to `main` or `master` to build and publish. After the first successful workflow run, configure pacman as
    described under **Add SUR to pacman**.
 
@@ -38,39 +40,51 @@ Use a dedicated key for SUR. On your trusted computer, run:
 gpg --full-generate-key
 ```
 
-For the prompts, choose **ECC (sign only)**, then **Curve 25519**. Set validity to `0` if you want no expiry. Enter a
-name and email for the key and protect it with a strong passphrase. Record the full fingerprint:
+For the prompts, choose **ECC (sign only)** and the **Ed25519** curve. Set validity to `0` if you want no expiry.
+Store the private key only as GitHub Actions secrets and keep an offline backup. Record the full fingerprint:
 
 ```sh
 gpg --list-secret-keys --keyid-format long
 gpg --fingerprint YOUR_EMAIL
 ```
 
-Export the private key directly into the GitHub Actions secret; this command does not print it to the terminal:
+Add the private key directly to GitHub Actions; this command does not print it to the terminal. Add the private key
+and fingerprint under **Settings → Secrets and variables → Actions**:
 
 ```sh
 gpg --armor --export-secret-keys YOUR_FULL_FINGERPRINT | gh secret set REPO_SIGNING_PRIVATE_KEY
 gh secret set REPO_SIGNING_KEY_ID --body YOUR_FULL_FINGERPRINT
 ```
 
-The workflow imports the private key into a temporary GPG keyring, signs every package and the pacman database, then
-publishes the public key and its fingerprint under `repo/x86_64/keyring/`. Never commit the private key or put it in
-the public repository. Keep an encrypted, offline backup; without it, you cannot continue signing as the same key.
+If the private key has a passphrase, add it without putting it in shell history:
 
-Verify the fingerprint through a separate trusted channel, such as a signed release announcement. The copy hosted
-beside the public key is useful for convenience, but should not be the only way you verify the key.
+```sh
+read -rsp 'GPG passphrase: ' GPG_KEY_PASSPHRASE; printf '\n'
+printf '%s' "$GPG_KEY_PASSPHRASE" | gh secret set REPO_SIGNING_KEY_PASSPHRASE
+unset GPG_KEY_PASSPHRASE
+```
+
+`REPO_SIGNING_PRIVATE_KEY` contains the armored private key. `REPO_SIGNING_KEY_ID` contains its full fingerprint.
+`REPO_SIGNING_KEY_PASSPHRASE` is optional and is needed only for a protected key. The workflow imports the key into a
+temporary GPG keyring, signs every package and the pacman database, then publishes the public key and its fingerprint
+under `repo/x86_64/keyring/`. Never commit the private key or put it in the public repository. Without the offline
+backup, you cannot continue signing as the same key.
+
+Verify the fingerprint through a separate trusted channel before trusting the key. The copy hosted beside the public
+key is useful for convenience, but should not be the only way you verify the key.
 
 ## Add SUR to pacman
 
 After the first successful signed build, initialize pacman's keyring if needed, fetch SUR's public key and fingerprint,
-and compare that fingerprint with the one you recorded when creating the key. Only continue if the values match:
+and compare that fingerprint with the one you recorded when creating the key. Only continue if the values match. The
+published key is at <https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg>:
 
 ```sh
 sudo pacman-key --init
 curl -fsSLo /tmp/sur-repo.gpg \
-  https://OWNER.github.io/REPOSITORY/repo/x86_64/keyring/synapse-repo.gpg
+  https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg
 curl -fsSLo /tmp/sur-repo.fingerprint \
-  https://OWNER.github.io/REPOSITORY/repo/x86_64/keyring/synapse-repo.gpg.fingerprint
+  https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg.fingerprint
 gpg --show-keys --with-fingerprint /tmp/sur-repo.gpg
 cat /tmp/sur-repo.fingerprint
 ```
@@ -87,7 +101,7 @@ Add this section to `/etc/pacman.conf`:
 ```ini
 [sur]
 SigLevel = Required TrustedOnly
-Server = https://OWNER.github.io/REPOSITORY/repo/x86_64
+Server = https://gisrocket.github.io/SUR/repo/x86_64
 ```
 
 Refresh package databases and install tools:
