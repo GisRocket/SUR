@@ -101,6 +101,7 @@ class SynapseTweaks(QMainWindow):
         self.setMinimumSize(720, 540)
         self.resize(900, 680)
         self.status_badges = {}
+        self.status_dots = {}
         self.status_details = {}
         self.status_contexts = {}
         self.output_views = {}
@@ -217,6 +218,8 @@ class SynapseTweaks(QMainWindow):
         layout.setSpacing(10)
 
         dot = QLabel("●")
+        dot.setObjectName("statusDot")
+        dot.setStyleSheet("color: #8993a4;")
         layout.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
 
         content = QVBoxLayout()
@@ -244,6 +247,7 @@ class SynapseTweaks(QMainWindow):
         layout.addLayout(content, 1)
 
         self.status_badges[target] = badge
+        self.status_dots[target] = dot
         self.status_details[target] = detail
         self.status_contexts[target] = context
         return card
@@ -365,9 +369,16 @@ class SynapseTweaks(QMainWindow):
         return page
 
     def set_status(self, target, text, detail, context="", tone="neutral"):
+        colors = {
+            "success": "#35a86b",
+            "warning": "#d69e2e",
+            "danger": "#d64545",
+            "neutral": "#8993a4",
+        }
         badge = self.status_badges[target]
         badge.setText(text)
         badge.setToolTip(tone.capitalize())
+        self.status_dots[target].setStyleSheet(f"color: {colors.get(tone, colors['neutral'])};")
         self.status_details[target].setText(detail)
         self.status_contexts[target].setText(context)
 
