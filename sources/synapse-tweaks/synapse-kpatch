@@ -41,14 +41,16 @@ module_files() {
 }
 
 cmd_info() {
-    local arch build_dir config klp_script livepatch_config klp_build_config source_patches built_modules
+    local arch build_dir config klp_script livepatch_config klp_build_config vmlinux_object source_patches built_modules
     local service_load service_active service_sub service_result service_enabled tool_path
     arch="$(uname -m)"
     echo "Kernel: $KERNEL_RELEASE ($arch)"
     build_dir="$(find_build_dir 2>/dev/null || true)"
     klp_script="$(find_klp_build 2>/dev/null || true)"
-    echo "Kernel build tree: ${build_dir:-missing for $KERNEL_RELEASE}"
+    if [ -n "$build_dir" ]; then echo "Kernel build tree: ready ($build_dir)"; else echo "Kernel build tree: missing for $KERNEL_RELEASE"; fi
     echo "klp-build: ${klp_script:-missing}"
+    if [ -n "$build_dir" ] && [ -s "$build_dir/vmlinux.o" ]; then vmlinux_object=ready; else vmlinux_object=missing; fi
+    echo "vmlinux.o: $vmlinux_object"
     if command -v systemctl >/dev/null 2>&1; then
         service_load="$(systemctl show synapse-kpatch-autoload.service -p LoadState --value 2>/dev/null || true)"
         if [ "$service_load" = not-found ]; then
@@ -137,6 +139,15 @@ find_build_dir() {
     return 1
 }
 
+prepare_vmlinux_object() {
+    local build_dir="$1"
+    if [ ! -s "$build_dir/vmlinux.o" ]; then
+        log "vmlinux.o is missing; compiling it once for klp-build (this can take a while)"
+        (cd "$build_dir" && make -j"$(nproc)" vmlinux.o) || die "could not build vmlinux.o in $build_dir"
+    fi
+    [ -s "$build_dir/vmlinux.o" ] || die "kernel build did not produce $build_dir/vmlinux.o"
+}
+
 find_kernel_config() {
     local build_dir="${1:-}" candidate
     for candidate in \
@@ -187,10 +198,11 @@ cmd_build() {
         log "no .patch/.diff files found for $KERNEL_RELEASE; nothing to build"
         return 0
     fi
-    build_dir="$(find_build_dir)" || die "full, matching kernel build tree with .config and vmlinux is required for $KERNEL_RELEASE"
+    build_dir="$(find_build_dir)" || die "matching configured kernel build tree is required for $KERNEL_RELEASE"
     klp_script="$(find_klp_build)" || die "klp-build is missing from the matching kernel build tree"
     grep -Eq '^CONFIG_LIVEPATCH=y$' "$build_dir/.config" || die "kernel was built without CONFIG_LIVEPATCH=y"
     grep -Eq '^CONFIG_KLP_BUILD=y$' "$build_dir/.config" || die "kernel was built without CONFIG_KLP_BUILD=y"
+    prepare_vmlinux_object "$build_dir"
     install -d -o root -g root -m 0755 "$out"
     while IFS= read -r -d '' patch; do
         base="$(basename "$patch")"

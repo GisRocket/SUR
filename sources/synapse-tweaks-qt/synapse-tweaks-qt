@@ -554,6 +554,7 @@ class SynapseTweaks(QMainWindow):
         service = fields.get("kpatch autoload service", "unknown")
         build_tree = fields.get("kernel build tree", "unknown")
         klp_builder = fields.get("klp-build", "unknown")
+        vmlinux_object = fields.get("vmlinux.o", "unknown")
 
         for toggle, state in ((self.auto_build_toggle, auto_build), (self.auto_load_toggle, auto_load)):
             blocker = QSignalBlocker(toggle)
@@ -562,11 +563,13 @@ class SynapseTweaks(QMainWindow):
 
         context = (
             f"{kernel} · kernel livepatch={build} · build support={klp_build} · kpatch tool={kpatch_tool} · "
-            f"build tree={build_tree} · klp-build={klp_builder} · autoload service={service} · "
+            f"build tree={build_tree} · klp-build={klp_builder} · vmlinux.o={vmlinux_object} · autoload service={service} · "
             f"auto-build={auto_build} · auto-load={auto_load}"
         )
         if kpatch_tool == "missing":
             self.set_status("live", "Kpatch unavailable", "The synapse-tweaks command is not available in the system PATH.", context, "warning")
+        elif build == "y" and klp_build == "y" and build_tree.startswith("ready") and klp_builder != "missing" and interface != "unavailable":
+            self.set_status("live", "Kpatch build supported", "This kernel has livepatch support and a klp-build tool. The first build prepares vmlinux.o if needed.", context, "success")
         elif interface == "unavailable":
             self.set_status("live", "Kernel support unavailable", "The running kernel does not expose the livepatch interface.", context, "warning")
         elif patches:
