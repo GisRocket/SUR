@@ -133,6 +133,10 @@ class SynapseTweaks(QMainWindow):
     def create_menus(self):
         menu_bar = self.menuBar()
         menu_bar.setNativeMenuBar(True)
+        # Keep the QMenuBar attached to the window so Plasma's platform
+        # integration can export it to the Global Menu applet, but never
+        # render it inside the application window.
+        menu_bar.setVisible(False)
         app_menu = menu_bar.addMenu("&Synapse Tweaks")
         refresh_action = QAction("Refresh status", self)
         refresh_action.setShortcut("F5")
