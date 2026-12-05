@@ -85,9 +85,8 @@ and compare that fingerprint with the one you recorded when creating the key. On
 published key is at <https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg>:
 
 ```sh
-sudo pacman-key --init
-curl -fsSLo /tmp/sur-repo.gpg \
-  https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg
+sudo pacman-key --init  # only if the keyring has not been initialized yet
+curl -fsSLo /tmp/sur-repo.gpg https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg
 curl -fsSLo /tmp/sur-repo.fingerprint \
   https://gisrocket.github.io/SUR/repo/x86_64/keyring/synapse-repo.gpg.fingerprint
 gpg --show-keys --with-fingerprint /tmp/sur-repo.gpg
@@ -100,6 +99,16 @@ Import the key into **pacman's own keyring** and locally trust it on this comput
 sudo pacman-key --add /tmp/sur-repo.gpg
 sudo pacman-key --lsign-key YOUR_FULL_FINGERPRINT
 ```
+
+For a quick setup, you can import the downloaded public key and locally sign it with:
+
+```sh
+sudo pacman-key --add /tmp/sur-repo.gpg
+sudo pacman-key --lsign-key 192A3367F4F02B99204BC9488304022AFFA19E80
+```
+
+Use the quick setup only after confirming that the fingerprint shown above matches the trusted fingerprint for SUR.
+It uses the same downloaded file, `/tmp/sur-repo.gpg`.
 
 Add this section to `/etc/pacman.conf`:
 
